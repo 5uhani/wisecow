@@ -1,0 +1,121 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image name (lowercase)
+        id: meta
+        run: |
+          IMAGE=$(echo "${REGISTRY}/${GITHUB_REPOSITORY_OWNER}/wisecow" | tr '[:upper:]' '[:lower:]')
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:latest
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Continuous deployment to your own cluster (only if KUBE_CONFIG secret exists)
+  deploy:
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for kubeconfig
+        id: kube
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          if [ -n "$KUBE_CONFIG" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::KUBE_CONFIG secret not set - skipping deploy to external cluster (see e2e-test job)."
+          fi
+
+      - name: Deploy to cluster
+        if: steps.kube.outputs.available == 'true'
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p ~/.kube
+          echo "$KUBE_CONFIG" | base64 -d > ~/.kube/config
+          sed -i "s|image: .*|image: ${{ needs.build-and-push.outputs.image }}:${{ github.sha }}|" k8s/deployment.yaml
+          kubectl apply -f k8s/deployment.yaml -f k8s/service.yaml
+          kubectl apply -f k8s/ingress-tls.yaml || echo "::warning::ingress-nginx / cert-manager not installed, TLS manifests skipped"
+          kubectl rollout status deployment/wisecow --timeout=180s
+
+  # End-to-end test on a throw-away kind cluster: build image, deploy, verify HTTPS.
+  e2e-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t wisecow:ci .
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+
+      - name: Load image into cluster
+        run: kind load docker-image wisecow:ci --name chart-testing
+
+      - name: Install cert-manager and ingress-nginx
+        run: |
+          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.15.3/cert-manager.yaml
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.2/deploy/static/provider/kind/deploy.yaml
+          kubectl -n cert-manager rollout status deploy/cert-manager-webhook --timeout=180s
+          kubectl -n ingress-nginx rollout status deploy/ingress-nginx-controller --timeout=240s
+
+      - name: Deploy Wisecow
+        run: |
+          sed -i "s|image: .*|image: wisecow:ci|; s|imagePullPolicy: .*|imagePullPolicy: IfNotPresent|" k8s/deployment.yaml
+          kubectl apply -f k8s/deployment.yaml -f k8s/service.yaml
+          kubectl rollout status deployment/wisecow --timeout=180s
+          for i in 1 2 3 4 5 6; do
+            kubectl apply -f k8s/ingress-tls.yaml && break
+            echo "retrying (webhooks not ready)..."; sleep 10
+          done
+
+      - name: Verify HTTPS
+        run: |
+          kubectl wait --for=condition=Ready certificate/wisecow-tls --timeout=120s
+          kubectl -n ingress-nginx port-forward svc/ingress-nginx-controller 8443:443 &
+          sleep 5
+          curl -vk --retry 5 --retry-delay 5 --retry-connrefused \
+            --resolve wisecow.local:8443:127.0.0.1 https://wisecow.local:8443/ | tee out.txt
+          grep -q "<pre>" out.txt
