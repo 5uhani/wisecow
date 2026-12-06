@@ -38,7 +38,7 @@ curl -k https://wisecow.local
 ```
 
 TLS is terminated at the Ingress using a certificate issued by cert-manager
-(self-signed here; swap the issuer for Let's Encrypt in production). HTTP is redirected to HTTPS.
+HTTP is redirected to HTTPS.
 
 ## CI/CD
 
