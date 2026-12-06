@@ -1,4 +1,4 @@
-# Wisecow on Kubernetes (Accuknox DevOps Trainee Assessment)
+# Wisecow on Kubernetes
 
 Containerised [Wisecow](https://github.com/nyrahul/wisecow) app with Kubernetes manifests, TLS, and a GitHub Actions CI/CD pipeline.
 
